@@ -5,6 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { Worker } from 'node:worker_threads';
 import { once } from 'node:events';
 import { StringDecoder } from 'node:string_decoder';
+import { isUtf8 } from 'node:buffer';
 import { ToolCtx, ToolDef, ToolOutput } from './types.js';
 import { KeelConfig } from '../config.js';
 import { FileChange } from '../events/types.js';
@@ -48,7 +49,9 @@ function readFile(abs: string): string {
     const stat = fs.fstatSync(fd);
     if (!stat.isFile()) throw new Error('只支持普通文件');
     if (stat.size > 2_000_000) throw new Error(`文件过大 (${stat.size} 字节)，请用 bash 处理`);
-    return fs.readFileSync(fd, 'utf8');
+    const bytes = fs.readFileSync(fd);
+    if (bytes.includes(0) || !isUtf8(bytes)) throw new Error('检测到二进制文件或非 UTF-8 编码，请用 bash 处理');
+    return bytes.toString('utf8');
   } finally { fs.closeSync(fd); }
 }
 
@@ -367,7 +370,6 @@ export const grepTool: ToolDef = {
         } catch {
           return;
         }
-        if (text.slice(0, 8000).includes('\0')) return; // 二进制文件
         const result = once(worker, 'message', { signal: controller.signal });
         worker.postMessage({ text, limit: 200 - hits.length });
         const [matches] = await result as [Array<[number, string]>];
