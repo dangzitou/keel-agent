@@ -83,15 +83,15 @@ function messagesToText(messages: ChatMessage[]): string {
 }
 
 /** 上下文压缩：用 fast 模型把旧消息折叠成摘要。事件流里全量历史永远在，fork 回去即可还原。 */
-async function maybeCompact(store: SessionStore, cfg: KeelConfig, ui: Ui, router: Router, budgetExceeded: () => Promise<boolean>, signal?: AbortSignal): Promise<boolean> {
+async function maybeCompact(store: SessionStore, cfg: KeelConfig, ui: Ui, router: Router, budgetExceeded: () => Promise<boolean>, signal?: AbortSignal): Promise<'ok' | 'budget' | 'failed'> {
   const st = fold(store.readAll());
-  if (estimateTokens(st.messages) <= cfg.context.compactThresholdTokens) return true;
+  if (estimateTokens(st.messages) <= cfg.context.compactThresholdTokens) return 'ok';
 
   let keep = cfg.context.keepRecentMessages;
   while (keep < st.messages.length && st.messages[st.messages.length - keep]?.role === 'tool') {
     keep++; // 不拆散 assistant(tool_calls) 与其 tool 结果
   }
-  if (st.messages.length <= keep + 2) return true;
+  if (st.messages.length <= keep + 2) return 'ok';
 
   const kept = st.messages.slice(st.messages.length - keep);
   const toSummarize = st.messages.slice(0, st.messages.length - keep);
@@ -99,7 +99,7 @@ async function maybeCompact(store: SessionStore, cfg: KeelConfig, ui: Ui, router
   const summaries: string[] = [];
   ui.note('上下文过长，用 fast 模型压缩历史…');
   for (let offset = 0; offset < text.length; offset += 60_000) {
-    if (await budgetExceeded()) return false;
+    if (await budgetExceeded()) return 'budget';
     await store.append('llm.request', { role: 'fast', model: router.modelRef('fast'), tools: [], messageCount: 2 });
     const res = await router.chat('fast', [
       {
@@ -110,11 +110,13 @@ async function maybeCompact(store: SessionStore, cfg: KeelConfig, ui: Ui, router
       { role: 'user', content: text.slice(offset, offset + 60_000) },
     ], undefined, { signal, onRetry: (attempt, error, delayMs) => {
       store.append('llm.retry', { attempt, error: error.message, delayMs });
-    } });
+    } }).catch(() => null);
+    if (!res) return 'failed';
+    const summary = typeof res.message.content === 'string' ? res.message.content : null;
     await store.append('llm.response', {
       role: 'fast',
       model: res.model,
-      content: res.message.content,
+      content: summary,
       toolCalls: [],
       usage: res.usage,
       costUsd: res.costUsd,
@@ -123,7 +125,8 @@ async function maybeCompact(store: SessionStore, cfg: KeelConfig, ui: Ui, router
       latencyMs: res.latencyMs,
       inHistory: false,
     });
-    summaries.push(res.message.content ?? '(空摘要)');
+    if (signal?.aborted || !summary?.trim()) return 'failed';
+    summaries.push(summary);
   }
   // Commit a new view only after every chunk succeeds; errors/budget stops keep the old view.
   await store.append('context.compacted', {
@@ -131,7 +134,7 @@ async function maybeCompact(store: SessionStore, cfg: KeelConfig, ui: Ui, router
     summary: summaries.join('\n\n'),
     keptMessages: kept,
   });
-  return true;
+  return 'ok';
 }
 
 /**
@@ -182,6 +185,7 @@ async function runLockedTurn(opts: TurnOptions): Promise<TurnSummary> {
   const sys: ChatMessage = { role: 'system', content: buildSystemPrompt(cfg, ctx.cwd) };
   const maxIters = opts.maxTurns ?? cfg.maxTurns;
   let pushbacks = 0;
+  let skipCompaction = false;
   let stop: StopReason = 'done';
   let evidenceOk: boolean | null = null;
   let iter = 0;
@@ -204,9 +208,17 @@ async function runLockedTurn(opts: TurnOptions): Promise<TurnSummary> {
     }
 
     if (await budgetExceeded()) { stop = 'budget'; break; }
-    if (!await maybeCompact(store, cfg, ui, router, budgetExceeded, opts.signal)) { stop = 'budget'; break; }
-    if (aborted()) { stop = 'aborted'; break; }
-    if (await budgetExceeded()) { stop = 'budget'; break; }
+    if (!skipCompaction) {
+      const compact = await maybeCompact(store, cfg, ui, router, budgetExceeded, opts.signal);
+      if (aborted()) { stop = 'aborted'; break; }
+      if (compact === 'budget' || await budgetExceeded()) { stop = 'budget'; break; }
+      if (compact === 'failed') {
+        skipCompaction = true;
+        const text = '上下文压缩失败，本回合继续使用完整历史。';
+        await store.append('system.note', { text, toModel: false });
+        ui.warn(text);
+      }
+    }
     const st = fold(store.readAll());
     const messages: ChatMessage[] = [sys, ...st.messages];
 

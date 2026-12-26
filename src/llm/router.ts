@@ -88,7 +88,8 @@ export class Router {
       onRetry: opts.onRetry,
     });
     const latencyMs = Date.now() - t0;
-    if (!result.message.content?.trim() && !result.message.tool_calls.length) throw new Error('LLM 响应为空，不能作为任务完成');
+    // 空摘要仍需计费，由压缩逻辑保留原历史。
+    if (role === 'main' && !result.message.content?.trim() && !result.message.tool_calls.length) throw new Error('LLM 响应为空，不能作为任务完成');
     const ids = new Set<string>();
     for (const call of result.message.tool_calls) {
       if (!call.id || ids.has(call.id) || !call.function?.name || typeof call.function.arguments !== 'string') throw new Error('LLM 返回了非法或重复的工具调用');

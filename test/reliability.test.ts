@@ -240,28 +240,70 @@ test('compaction: the middle and full tool arguments reach the summarizer', asyn
   } finally { MockProvider.prototype.chat = original; }
 });
 
-test('compaction: partial failure or budget exhaustion preserves the old view and accounts for calls', async (t) => {
-  const original = MockProvider.prototype.chat;
-  try {
-    for (const mode of ['error', 'budget']) {
-      const ctx = fixture(t);
-      ctx.store.append('user.message', { text: 'OLD_CONTEXT'.repeat(16000) });
-      for (let i = 0; i < 8; i++) ctx.store.append('user.message', { text: `recent ${i}` });
-      ctx.cfg.budget.maxTokensPerSession = mode === 'budget' ? 2 : 100;
-      let calls = 0;
-      MockProvider.prototype.chat = async () => {
-        if (++calls === 2) throw new Error('summary failed');
-        return response();
-      };
-      const result = await runUserTurn(ctx);
-      assert.equal(result.stopReason, mode);
-      assert.equal(calls, mode === 'budget' ? 1 : 2);
-      const events = ctx.store.readAll();
-      assert.equal(events.filter((e) => e.type === 'context.compacted').length, 0);
-      assert.match(fold(events).messages[0]!.content!, /^OLD_CONTEXT/);
-      assert.equal(fold(events).spend.inputTokens + fold(events).spend.outputTokens, 2);
+for (const { mode, cap, stop, requests, tokens } of [
+  { mode: 'empty', cap: 100, stop: 'done', requests: ['fast', 'fast', 'main', 'main'], tokens: 8 },
+  { mode: 'empty array', cap: 100, stop: 'done', requests: ['fast', 'fast', 'main', 'main'], tokens: 8 },
+  { mode: '503', cap: 100, stop: 'done', requests: ['fast', 'fast', 'fast', 'main', 'main'], tokens: 6 },
+  { mode: 'abort', cap: 100, stop: 'aborted', requests: ['fast', 'fast'], tokens: 2 },
+  { mode: 'budget', cap: 2, stop: 'budget', requests: ['fast'], tokens: 2 },
+  { mode: 'empty at cap', cap: 4, stop: 'budget', requests: ['fast', 'fast'], tokens: 4 },
+]) {
+  test(`compaction: ${mode} after a successful chunk preserves the old view and accounts for calls`, async (t) => {
+    const ctx = fixture(t);
+    const controller = new AbortController();
+    const history = ['OLD_CONTEXT'.repeat(6000), 'recent 1', 'recent 2'];
+    for (const text of history) ctx.store.append('user.message', { text });
+    ctx.cfg.context = { compactThresholdTokens: 1, keepRecentMessages: 1 };
+    ctx.cfg.budget.maxTokensPerSession = cap;
+    const models: string[] = [];
+    let mainHistory: string[] | undefined;
+    const server = await startSseServer((i, body, res) => {
+      const { model, messages } = JSON.parse(body);
+      models.push(model);
+      let message: unknown = response().message;
+      if (model === 'fast' && i > 0) {
+        if (mode === 'abort') { controller.abort(); return; }
+        if (mode === '503') { res.writeHead(503, { 'retry-after': '0.01' }); res.end('busy'); return; }
+        message = { content: mode === 'empty array' ? [] : null, tool_calls: [] };
+      }
+      if (model === 'main' && !mainHistory) {
+        mainHistory = messages.slice(1).map((m: { content: string }) => m.content);
+        message = response('glob', { pattern: '*' }).message;
+      }
+      res.end(JSON.stringify({ choices: [{ message }], usage: { prompt_tokens: 1, completion_tokens: 1 } }));
+    });
+    t.after(() => server.close());
+    process.env.KEEL_MOCK = '0';
+    process.env.COMPACTION_TEST_KEY = 'local-test';
+    t.after(() => { process.env.KEEL_MOCK = '1'; delete process.env.COMPACTION_TEST_KEY; });
+    ctx.cfg.providers.local = { baseURL: server.url, apiKeyEnv: 'COMPACTION_TEST_KEY' };
+    ctx.cfg.router = { main: 'local/main', fast: 'local/fast' };
+    ctx.cfg.llm = { stream: false, retries: 1, timeoutMs: 5000 };
+
+    const result = await runUserTurn({ ...ctx, signal: controller.signal });
+    const events = ctx.store.readAll();
+    const state = fold(events);
+    const notes = events.filter((e) => e.type === 'system.note');
+    assert.equal(result.stopReason, stop);
+    assert.equal(events.at(-1)!.data.stopReason, stop);
+    assert.deepEqual(models, requests);
+    assert.ok(!events.some((e) => e.type === 'context.compacted' || e.type === 'error'));
+    assert.equal(state.messages[0]!.content, history[0]);
+    assert.equal(state.spend.inputTokens + state.spend.outputTokens, tokens);
+    assert.equal(events.filter((e) => e.type === 'llm.retry').length, mode === '503' ? 1 : 0);
+    assert.equal(notes.length, stop === 'done' ? 1 : 0);
+    if (stop === 'done') {
+      assert.match(String(notes[0]!.data.text), /压缩失败/);
+      assert.deepEqual(mainHistory, [...history, ctx.userText]);
     }
-  } finally { MockProvider.prototype.chat = original; }
+  });
+}
+
+test('a blank main response still fails the turn', async (t) => {
+  const ctx = fixture(t);
+  setMockScript([() => ({ ...response(), message: { content: null, tool_calls: [] } })]);
+  assert.equal((await runUserTurn(ctx)).stopReason, 'error');
+  assert.ok(ctx.store.readAll().some((e) => e.type === 'error' && e.data.where === 'llm'));
 });
 
 for (const signal of ['SIGTERM', 'SIGINT'] as const) {
